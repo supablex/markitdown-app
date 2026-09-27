@@ -11,6 +11,7 @@ swiftc -O build/MarkItDown.swift -o "$APP/Contents/MacOS/MarkItDown" -framework 
 cp Info.plist "$APP/Contents/Info.plist"
 [[ -f AppIcon.icns ]] || swift Icon.swift
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp mdlatex.py "$APP/Contents/Resources/"
 codesign --force --sign - "$APP" >/dev/null
 if [[ "$1" == "install" ]]; then
 	osascript -e 'tell application id "com.gurayyilmaz.markitdown" to quit' 2>/dev/null || true

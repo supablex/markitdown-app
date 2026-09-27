@@ -108,18 +108,22 @@ enum Engine {
 
     static let renderScript = """
     import sys
+    sys.path.insert(0, sys.argv[3])
     from markdown_it import MarkdownIt
-    text = open(sys.argv[1], encoding="utf-8").read()
+    from mdlatex import prepare, restore_html
+    text = prepare(open(sys.argv[1], encoding="utf-8").read())
     md = MarkdownIt("commonmark", {"breaks": True, "html": True}).enable(["table", "strikethrough"])
-    open(sys.argv[2], "w", encoding="utf-8").write(md.render(text))
+    open(sys.argv[2], "w", encoding="utf-8").write(restore_html(md.render(text)))
     """
 
     /// Markdown işaretlerini kaldırır: listeler • / 1. olur, tablolar sekmeyle ayrılır, bağlantılar "metin (adres)" olur.
     static let plainScript = #"""
     import re, sys
+    sys.path.insert(0, sys.argv[3])
     from markdown_it import MarkdownIt
     from markdown_it.tree import SyntaxTreeNode
-    text = open(sys.argv[1], encoding="utf-8").read()
+    from mdlatex import prepare, restore_plain
+    text = prepare(open(sys.argv[1], encoding="utf-8").read())
     md = MarkdownIt("commonmark", {"breaks": True, "html": True}).enable(["table", "strikethrough"])
 
     def inline(node):
@@ -174,7 +178,7 @@ enum Engine {
             return sep.join(items)
         return "\n\n".join(blocks(n.children, indent, depth))
 
-    result = "\n\n".join(blocks(SyntaxTreeNode(md.parse(text)).children, "", 0))
+    result = restore_plain("\n\n".join(blocks(SyntaxTreeNode(md.parse(text)).children, "", 0)))
     open(sys.argv[2], "w", encoding="utf-8").write(result + "\n")
     """#
 
@@ -188,7 +192,7 @@ enum Engine {
             try? FileManager.default.removeItem(at: output)
         }
         guard (try? markdown.write(to: input, atomically: true, encoding: .utf8)) != nil,
-              run(python, ["-c", script, input.path, output.path]).status == 0 else { return nil }
+              run(python, ["-c", script, input.path, output.path, Bundle.main.resourcePath ?? ""]).status == 0 else { return nil }
         return try? String(contentsOf: output, encoding: .utf8)
     }
 
