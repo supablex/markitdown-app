@@ -322,9 +322,19 @@ final class Item {
     let source: String
     let fileURL: URL?
     var state = State.waiting
-    var markdown = ""
+    var markdown = "" { didSet { searchIndex = nil } }
     var error = ""
     var isPasted = false
+
+    var searchIndex: SearchText?
+    var contentIndex: SearchText {
+        if let searchIndex { return searchIndex }
+        let index = SearchText(markdown)
+        searchIndex = index
+        return index
+    }
+    lazy var nameIndex = SearchText(name)
+    lazy var folderIndex = SearchText(isPasted ? "" : fileURL?.deletingLastPathComponent().path ?? "")
 
     init(file: URL, name: String? = nil) {
         fileURL = file
@@ -351,6 +361,165 @@ final class Item {
         let raw = isPasted ? name : fileURL?.deletingPathExtension().lastPathComponent ?? name
         let cleaned = String(raw.map { "/:?&=#\\".contains($0) ? "-" : $0 }.prefix(80))
         return cleaned.isEmpty ? "belge" : cleaned
+    }
+}
+
+// MARK: - Arama
+
+/// Büyük/küçük harf, aksan, genişlik ve Türkçe ı/İ farkı gözetmeden aranabilen metin.
+/// Bulunan aralıklar her zaman özgün metnin konumlarıyla döner.
+final class SearchText {
+    let original: NSString
+    let folded: NSString
+    /// Katlanmış metindeki her UTF-16 konumunun özgün metindeki karşılığı; uzunluk değişmediyse nil.
+    private let map: [Int]?
+
+    static func fold(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .replacingOccurrences(of: "ı", with: "i")
+    }
+
+    /// Karakter karakter katlar: ASCII hızlı yoldan, diğerleri önbellekli. Böylece "ß" → "ss",
+    /// ayrışık "é" → "e" gibi uzunluk değiştiren durumlarda da konumlar doğru eşlenir.
+    init(_ text: String) {
+        original = text as NSString
+        var out: [UInt16] = []
+        out.reserveCapacity(original.length)
+        var positions: [Int]?
+        var cache: [UInt32: [UInt16]] = [:]
+        var position = 0
+        for scalar in text.unicodeScalars {
+            let width = scalar.utf16.count
+            if scalar.value < 0x80 {
+                let c = UInt16(scalar.value)
+                out.append(c >= 65 && c <= 90 ? c + 32 : c)
+                positions?.append(position)
+            } else {
+                let f: [UInt16]
+                if let hit = cache[scalar.value] { f = hit } else {
+                    f = scalar.properties.generalCategory == .nonspacingMark ? [] : Array(Self.fold(String(scalar)).utf16)
+                    cache[scalar.value] = f
+                }
+                if positions == nil, f.count != width { positions = Array(0..<out.count) }
+                out.append(contentsOf: f)
+                if positions != nil { positions!.append(contentsOf: repeatElement(position, count: f.count)) }
+            }
+            position += width
+        }
+        positions?.append(position)
+        folded = NSString(characters: out, length: out.count)
+        map = positions
+    }
+
+    func originalRange(_ r: NSRange) -> NSRange {
+        guard let map else { return r }
+        let start = map[r.location], end = map[NSMaxRange(r)]
+        return NSRange(location: start, length: max(end - start, 1))
+    }
+
+    func contains(_ token: String) -> Bool {
+        folded.range(of: token, options: .literal).location != NSNotFound
+    }
+
+    func firstRange(of token: String) -> NSRange? {
+        let r = folded.range(of: token, options: .literal)
+        return r.location == NSNotFound ? nil : originalRange(r)
+    }
+
+    func ranges(of token: String, limit: Int = 5000) -> [NSRange] {
+        var out: [NSRange] = []
+        var from = 0
+        while out.count < limit, from < folded.length {
+            let r = folded.range(of: token, options: .literal, range: NSRange(location: from, length: folded.length - from))
+            if r.location == NSNotFound { break }
+            out.append(originalRange(r))
+            from = NSMaxRange(r)
+        }
+        return out
+    }
+}
+
+/// Boşlukla ayrılmış kelimelerin hepsi eşleşmeli; "tırnak içi" ifade tek parça aranır.
+struct SearchQuery: Equatable {
+    let tokens: [String]
+
+    init(_ raw: String) {
+        let folded = SearchText(raw).folded
+        let re = try! NSRegularExpression(pattern: "\"([^\"]+)\"|(\\S+)")
+        var seen = Set<String>()
+        tokens = re.matches(in: folded as String, range: NSRange(location: 0, length: folded.length)).compactMap { m in
+            let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+            let t = folded.substring(with: r).trimmingCharacters(in: CharacterSet(charactersIn: "\"").union(.whitespaces))
+            return t.isEmpty || !seen.insert(t).inserted ? nil : t
+        }
+    }
+
+    var isEmpty: Bool { tokens.isEmpty }
+}
+
+struct SearchHit {
+    var score = 0
+    var snippet: String?
+    var snippetHits: [NSRange] = []
+}
+
+enum Search {
+    /// Eşleşmezse nil. Ad başında > kelime başında > adın içinde > klasör > belge içeriği > adda harf sırası.
+    static func match(_ item: Item, _ query: SearchQuery) -> SearchHit? {
+        let name = item.nameIndex.folded
+        var hit = SearchHit()
+        var contentHit: NSRange?
+        for token in query.tokens {
+            var best = 0
+            let r = name.range(of: token, options: .literal)
+            if r.location != NSNotFound {
+                best = r.location == 0 ? 120 : isBoundary(name, r.location - 1) ? 100 : 60
+            } else {
+                if item.folderIndex.contains(token) { best = 25 }
+                if let c = item.contentIndex.firstRange(of: token) {
+                    best = max(best, 15)
+                    if contentHit == nil || c.location < contentHit!.location { contentHit = c }
+                } else if best == 0, (token as NSString).length >= 3, isSubsequence(token as NSString, of: name) {
+                    best = 12
+                }
+            }
+            guard best > 0 else { return nil }
+            hit.score += best
+        }
+        if let contentHit {
+            let text = snippet(item.contentIndex.original, around: contentHit)
+            let index = SearchText(text)
+            hit.snippet = text
+            hit.snippetHits = query.tokens.flatMap { index.ranges(of: $0, limit: 20) }
+        }
+        return hit
+    }
+
+    static func isBoundary(_ s: NSString, _ i: Int) -> Bool {
+        guard let scalar = UnicodeScalar(s.character(at: i)) else { return true }
+        return !CharacterSet.alphanumerics.contains(scalar)
+    }
+
+    static func isSubsequence(_ token: NSString, of s: NSString) -> Bool {
+        var i = 0
+        for j in 0..<s.length where i < token.length && s.character(at: j) == token.character(at: i) { i += 1 }
+        return i == token.length
+    }
+
+    /// Eşleşmenin biraz öncesinden başlayan, tek satırlık, Markdown işaretlerinden arındırılmış önizleme.
+    static func snippet(_ s: NSString, around r: NSRange) -> String {
+        var start = max(0, r.location - 24)
+        if start > 0 {
+            let space = s.rangeOfCharacter(from: .whitespacesAndNewlines, options: [],
+                                           range: NSRange(location: start, length: r.location - start))
+            if space.location != NSNotFound { start = NSMaxRange(space) }
+        }
+        let end = min(s.length, NSMaxRange(r) + 140)
+        let range = s.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
+        let text = s.substring(with: range)
+            .replacingOccurrences(of: "[\\s|#*>`]+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        return range.location > 0 ? "…" + text : text
     }
 }
 
@@ -427,18 +596,98 @@ final class PlainTextView: NSTextView {
 
 final class ListTable: NSTableView {
     var onDelete: (() -> Void)?
+    /// Listedeyken yazmaya başlamak aramayı başlatır.
+    var onType: ((String) -> Void)?
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 51 || event.keyCode == 117 { onDelete?() } else { super.keyDown(with: event) }
+        if event.keyCode == 51 || event.keyCode == 117 {
+            onDelete?()
+        } else if event.modifierFlags.intersection([.command, .control]).isEmpty, let s = event.characters, !s.isEmpty,
+                  s.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0)
+                      && !CharacterSet.whitespaces.contains($0) && !(0xF700...0xF8FF).contains($0.value) }) {
+            onType?(s)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
+/// Liste satırı: durum simgesi, ad ve arama sırasında içerikten bir önizleme; eşleşen kısımlar kalın.
+final class ResultCell: NSTableCellView {
+    let icon = NSImageView()
+    let title = NSTextField(labelWithString: "")
+    let snippet = NSTextField(labelWithString: "")
+    private var titleText = "", titleHits: [NSRange] = []
+    private var snippetText = "", snippetHits: [NSRange] = []
+
+    init(_ id: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        identifier = id
+        imageView = icon
+        textField = title
+        title.lineBreakMode = .byTruncatingMiddle
+        snippet.lineBreakMode = .byTruncatingTail
+        for l in [title, snippet] { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+        let stack = NSStackView(views: [title, snippet])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 1
+        for v in [icon, stack] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            icon.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            stack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(title: String, titleHits: [NSRange], snippet: String?, snippetHits: [NSRange]) {
+        titleText = title
+        self.titleHits = titleHits
+        snippetText = snippet ?? ""
+        self.snippetHits = snippetHits
+        self.snippet.isHidden = snippet == nil
+        restyle()
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle { didSet { restyle() } }
+
+    private func restyle() {
+        let emphasized = backgroundStyle == .emphasized
+        title.attributedStringValue = Self.styled(titleText, titleHits, size: 13, lineBreak: .byTruncatingMiddle,
+                                                  color: emphasized ? .alternateSelectedControlTextColor : .labelColor)
+        snippet.attributedStringValue = Self.styled(snippetText, snippetHits, size: 11, lineBreak: .byTruncatingTail,
+                                                    color: emphasized ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.85)
+                                                                      : .secondaryLabelColor)
+    }
+
+    static func styled(_ text: String, _ hits: [NSRange], size: CGFloat, lineBreak: NSLineBreakMode,
+                       color: NSColor) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = lineBreak
+        let s = NSMutableAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: size), .foregroundColor: color, .paragraphStyle: paragraph,
+        ])
+        let bold = NSFont.systemFont(ofSize: size, weight: .bold)
+        for r in hits where NSMaxRange(r) <= s.length { s.addAttribute(.font, value: bold, range: r) }
+        return s
     }
 }
 
 // MARK: - Uygulama
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-    NSTextViewDelegate, NSMenuItemValidation, NSWindowDelegate {
+    NSTextViewDelegate, NSMenuItemValidation, NSWindowDelegate, NSSearchFieldDelegate {
     var window: NSPanel!
     let dropView = DropView()
     let urlField = NSTextField()
+    let searchField = NSSearchField()
+    let noResultsLabel = NSTextField(labelWithString: "Sonuç yok")
     let table = ListTable()
     let textView = PlainTextView()
     let splitView = NSSplitView()
@@ -457,6 +706,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     let saveAllButton = NSButton(title: "Tümünü Kaydet…", target: nil, action: #selector(saveAll))
 
     var items: [Item] = []
+    /// Listede görünen satırlar: arama yoksa `items`, varsa eşleşenler (en iyi eşleşme üstte).
+    var rows: [Item] = []
+    var query = SearchQuery("")
+    var hits: [ObjectIdentifier: SearchHit] = [:]
+    /// Açık belgedeki eşleşmeler; ↩ / ⇧↩ ile aralarında gezilir.
+    var matchRanges: [NSRange] = []
+    var matchIndex = -1
+    var syncingSelection = false
+    static let highlightColor = NSColor.systemYellow.withAlphaComponent(0.45)
     var engineReady = false
     var installing = false
     var installError: String?
@@ -467,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         return q
     }()
 
-    var selected: Item? { table.selectedRow >= 0 && table.selectedRow < items.count ? items[table.selectedRow] : nil }
+    var selected: Item? { table.selectedRow >= 0 && table.selectedRow < rows.count ? rows[table.selectedRow] : nil }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -579,10 +837,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             }
         }
         items += fresh
-        table.reloadData()
-        if let first = fresh.first ?? existing, let row = items.firstIndex(where: { $0 === first }) {
-            table.selectRowIndexes([row], byExtendingSelection: false)
-            table.scrollRowToVisible(row)
+        if let first = fresh.first ?? existing {
+            reveal(first)
+        } else {
+            applyFilter()
         }
         fresh.forEach(start)
         showSelected()
@@ -604,15 +862,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         reload(item)
         queue.addOperation {
             let result = Engine.process(item)
+            let index = result.markdown.map(SearchText.init)
             DispatchQueue.main.async {
                 if let md = result.markdown {
                     item.markdown = md
+                    item.searchIndex = index
                     item.state = .done
                 } else {
                     item.error = result.error ?? "Dönüştürülemedi."
                     item.state = .failed
                 }
                 self.reload(item)
+                if !self.query.isEmpty { self.applyFilter() }
                 if self.selected === item { self.showSelected() } else { self.refresh() }
             }
         }
@@ -622,8 +883,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     func startPending() { items.filter { $0.state == .waiting }.forEach(start) }
 
     func reload(_ item: Item) {
-        guard let row = items.firstIndex(where: { $0 === item }) else { return }
+        guard let row = rows.firstIndex(where: { $0 === item }) else { return }
         table.reloadData(forRowIndexes: [row], columnIndexes: [0])
+    }
+
+    // MARK: Arama
+
+    @objc func focusSearch() {
+        guard !items.isEmpty else { return }
+        window.makeFirstResponder(searchField)
+    }
+
+    @objc func searchChanged() { applyFilter() }
+
+    /// Öğeyi seçer; arama onu gizliyorsa aramayı temizler.
+    func reveal(_ item: Item) {
+        if !query.isEmpty, Search.match(item, query) == nil { searchField.stringValue = "" }
+        applyFilter(select: item)
+    }
+
+    /// Listeyi aramaya göre yeniden kurar; `target` verilmezse önceki seçim korunur.
+    func applyFilter(select target: Item? = nil) {
+        let previous = selected
+        let newQuery = SearchQuery(searchField.stringValue)
+        let queryChanged = newQuery != query
+        query = newQuery
+        hits = [:]
+        if query.isEmpty {
+            rows = items
+        } else {
+            var scored: [(score: Int, order: Int, item: Item)] = []
+            for (order, item) in items.enumerated() {
+                guard let hit = Search.match(item, query) else { continue }
+                hits[ObjectIdentifier(item)] = hit
+                scored.append((hit.score, order, item))
+            }
+            rows = scored.sorted { $0.score != $1.score ? $0.score > $1.score : $0.order < $1.order }.map(\.item)
+        }
+
+        syncingSelection = true
+        table.reloadData()
+        var row = (target ?? previous).flatMap { want in rows.firstIndex { $0 === want } }
+        if row == nil, !query.isEmpty, !rows.isEmpty { row = 0 }
+        if let row {
+            table.selectRowIndexes([row], byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+        } else {
+            table.deselectAll(nil)
+        }
+        syncingSelection = false
+
+        if selected !== previous || target != nil {
+            showSelected()
+        } else {
+            if queryChanged { highlightMatches(scroll: true) }
+            refresh()
+        }
+    }
+
+    /// Açık belgedeki eşleşmeleri boyar; `scroll` ise ilkini ortaya getirir.
+    func highlightMatches(scroll: Bool) {
+        matchRanges = []
+        matchIndex = -1
+        guard let layout = textView.layoutManager else { return }
+        let length = (textView.string as NSString).length
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: length))
+        guard !query.isEmpty, let item = selected, item.state == .done, item.markdown == textView.string else { return }
+        matchRanges = query.tokens.flatMap { item.contentIndex.ranges(of: $0) }
+            .filter { NSMaxRange($0) <= length }
+            .sorted { $0.location < $1.location }
+        for r in matchRanges {
+            layout.addTemporaryAttribute(.backgroundColor, value: Self.highlightColor, forCharacterRange: r)
+        }
+        if scroll, let first = matchRanges.first { center(first) }
+    }
+
+    func center(_ range: NSRange) {
+        guard let layout = textView.layoutManager, let container = textView.textContainer else { return }
+        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
+        let visible = textView.visibleRect
+        let y = rect.midY + textView.textContainerOrigin.y - visible.height / 2
+        textView.scrollToVisible(NSRect(x: 0, y: max(0, y), width: 1, height: visible.height))
+    }
+
+    /// ↩ sonraki, ⇧↩ önceki eşleşme; belgede eşleşme yoksa belgeye geçer.
+    func jumpToMatch(_ step: Int) {
+        guard !matchRanges.isEmpty else {
+            if selected?.state == .done { window.makeFirstResponder(textView) } else { NSSound.beep() }
+            return
+        }
+        let n = matchRanges.count
+        matchIndex = matchIndex < 0 ? (step > 0 ? 0 : n - 1) : (matchIndex + step + n) % n
+        let r = matchRanges[matchIndex]
+        center(r)
+        textView.showFindIndicator(for: r)
+        refresh()
+    }
+
+    func moveSelection(_ step: Int) {
+        guard !rows.isEmpty else { return }
+        let current = table.selectedRow
+        let row = current < 0 ? (step > 0 ? 0 : rows.count - 1) : max(0, min(rows.count - 1, current + step))
+        table.selectRowIndexes([row], byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard control === searchField else { return false }
+        switch selector {
+        case #selector(NSResponder.moveDown(_:)): moveSelection(1)
+        case #selector(NSResponder.moveUp(_:)): moveSelection(-1)
+        case #selector(NSResponder.insertNewline(_:)):
+            jumpToMatch(NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1)
+        case #selector(NSResponder.cancelOperation(_:)):
+            if searchField.stringValue.isEmpty {
+                window.makeFirstResponder(table)
+            } else {
+                searchField.stringValue = ""
+                applyFilter()
+            }
+        default: return false
+        }
+        return true
     }
 
     func showSelected() {
@@ -631,6 +1013,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         guard let item = selected else {
             textView.isEditable = false
             textView.string = ""
+            highlightMatches(scroll: false)
             return
         }
         switch item.state {
@@ -648,6 +1031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             textView.textColor = .systemRed
         }
         textView.scrollToBeginningOfDocument(nil)
+        highlightMatches(scroll: true)
     }
 
     func refresh() {
@@ -696,17 +1080,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         saveAllButton.isHidden = items.filter { $0.state == .done }.count < 2
 
         let busy = items.filter { $0.state == .working || $0.state == .waiting }.count
+        var status: String
         if busy > 0 {
-            statusLabel.stringValue = "\(busy) belge dönüştürülüyor…"
+            status = "\(busy) belge dönüştürülüyor…"
         } else if let item, item.state == .done {
             let text = item.markdown
-            statusLabel.stringValue = text.isEmpty ? "Bu belgede metin bulunamadı"
-                : "\(text.split(separator: "\n", omittingEmptySubsequences: false).count.formatted()) satır · \(text.count.formatted()) karakter"
+            if !matchRanges.isEmpty {
+                status = matchIndex < 0 ? "Bu belgede \(matchRanges.count.formatted()) eşleşme · ↩ sonraki"
+                    : "Eşleşme \((matchIndex + 1).formatted()) / \(matchRanges.count.formatted()) · ↩ sonraki · ⇧↩ önceki"
+            } else {
+                status = text.isEmpty ? "Bu belgede metin bulunamadı"
+                    : "\(text.split(separator: "\n", omittingEmptySubsequences: false).count.formatted()) satır · \(text.count.formatted()) karakter"
+            }
         } else if item?.state == .failed {
-            statusLabel.stringValue = "Dönüştürülemedi"
+            status = "Dönüştürülemedi"
         } else {
-            statusLabel.stringValue = ""
+            status = ""
         }
+        if !query.isEmpty {
+            status = "\(rows.count) / \(items.count) belge" + (status.isEmpty ? "" : " · " + status)
+        }
+        statusLabel.stringValue = status
+        noResultsLabel.isHidden = !(rows.isEmpty && !query.isEmpty)
     }
 
     func symbol(_ name: String) -> NSImage? {
@@ -758,9 +1153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         let item = Item(file: url, name: "Yapıştırılan resim \(stamp)")
         item.isPasted = true
         items.append(item)
-        table.reloadData()
-        table.selectRowIndexes([items.count - 1], byExtendingSelection: false)
-        table.scrollRowToVisible(items.count - 1)
+        reveal(item)
         start(item)
         showSelected()
         return true
@@ -771,7 +1164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         let pb = NSPasteboard.general
         let text = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let responder = window.firstResponder as? NSTextView
-        let inLinkField = responder?.delegate === urlField
+        let inLinkField = responder?.delegate === urlField || responder?.delegate === searchField
         let editing = (responder === textView && textView.isEditable) || (inLinkField && !text.contains("\n"))
         let files = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         if !files.isEmpty {
@@ -783,11 +1176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             convertLink()
         } else if !editing, !text.isEmpty {
             let stamp = Date().formatted(.dateTime.hour().minute().second())
-            items.append(Item(text: text, name: "Yapıştırılan metin \(stamp)"))
-            table.reloadData()
-            table.selectRowIndexes([items.count - 1], byExtendingSelection: false)
-            table.scrollRowToVisible(items.count - 1)
-            showSelected()
+            let item = Item(text: text, name: "Yapıştırılan metin \(stamp)")
+            items.append(item)
+            reveal(item)
         } else {
             NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: sender)
         }
@@ -932,24 +1323,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     @objc func removeSelected() {
         let row = targetRow
-        guard row >= 0, row < items.count else { return }
-        items.remove(at: row)
+        guard row >= 0, row < rows.count else { return }
+        let item = rows.remove(at: row)
+        items.removeAll { $0 === item }
         table.reloadData()
-        if !items.isEmpty { table.selectRowIndexes([min(row, items.count - 1)], byExtendingSelection: false) }
+        if !rows.isEmpty { table.selectRowIndexes([min(row, rows.count - 1)], byExtendingSelection: false) }
         showSelected()
     }
 
     @objc func retrySelected() {
         let row = targetRow
-        guard row >= 0, row < items.count, !items[row].source.isEmpty,
-              items[row].state == .failed || items[row].state == .done else { return }
-        start(items[row])
+        guard row >= 0, row < rows.count, !rows[row].source.isEmpty,
+              rows[row].state == .failed || rows[row].state == .done else { return }
+        start(rows[row])
         if row == table.selectedRow { showSelected() }
     }
 
     @objc func revealSelected() {
         let row = targetRow
-        guard row >= 0, row < items.count, !items[row].isPasted, let url = items[row].fileURL else { return }
+        guard row >= 0, row < rows.count, !rows[row].isPasted, let url = rows[row].fileURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
@@ -976,7 +1368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         let row = targetRow
-        let item = row >= 0 && row < items.count ? items[row] : nil
+        let item = row >= 0 && row < rows.count ? rows[row] : nil
         switch menuItem.action {
         case #selector(toggleLogin):
             menuItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -990,19 +1382,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             return engineReady && item?.source.isEmpty == false && (item?.state == .failed || item?.state == .done)
         case #selector(revealSelected): return item?.fileURL != nil && item?.isPasted == false
         case #selector(openFiles): return engineReady || installing
+        case #selector(focusSearch): return !items.isEmpty
         default: return true
         }
     }
 
     // MARK: Tablo
 
-    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        row < rows.count && hits[ObjectIdentifier(rows[row])]?.snippet != nil ? 40 : 26
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let id = NSUserInterfaceItemIdentifier("cell")
-        let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? NSTableCellView) ?? makeCell(id)
-        let item = items[row]
-        cell.textField?.stringValue = item.name
+        let id = NSUserInterfaceItemIdentifier("result")
+        let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? ResultCell) ?? ResultCell(id)
+        let item = rows[row]
+        let hit = hits[ObjectIdentifier(item)]
+        cell.configure(title: item.name, titleHits: query.tokens.flatMap { item.nameIndex.ranges(of: $0, limit: 20) },
+                       snippet: hit?.snippet, snippetHits: hit?.snippetHits ?? [])
         cell.toolTip = item.source
         let (name, color): (String, NSColor) = switch item.state {
         case .waiting: ("clock", .tertiaryLabelColor)
@@ -1015,34 +1414,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         return cell
     }
 
-    func makeCell(_ id: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-        let cell = NSTableCellView()
-        cell.identifier = id
-        let image = NSImageView()
-        let label = NSTextField(labelWithString: "")
-        label.lineBreakMode = .byTruncatingMiddle
-        for v in [image, label] as [NSView] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(v)
-        }
-        cell.imageView = image
-        cell.textField = label
-        NSLayoutConstraint.activate([
-            image.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-            image.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            image.widthAnchor.constraint(equalToConstant: 16),
-            label.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 7),
-            label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-        ])
-        return cell
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        if !syncingSelection { showSelected() }
     }
-
-    func tableViewSelectionDidChange(_ notification: Notification) { showSelected() }
 
     func textDidChange(_ notification: Notification) {
         guard let item = selected, item.state == .done else { return }
         item.markdown = textView.string
+        if !query.isEmpty { highlightMatches(scroll: false) }
         refresh()
     }
 
@@ -1101,6 +1480,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         table.dataSource = self
         table.delegate = self
         table.onDelete = { [weak self] in self?.removeSelected() }
+        table.onType = { [weak self] text in
+            guard let self else { return }
+            window.makeFirstResponder(searchField)
+            (searchField.currentEditor() as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            applyFilter()
+        }
         let menu = NSMenu()
         menu.addItem(withTitle: "Finder'da Göster", action: #selector(revealSelected), keyEquivalent: "")
         menu.addItem(withTitle: "Yeniden Dönüştür", action: #selector(retrySelected), keyEquivalent: "")
@@ -1113,6 +1498,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         listScroll.autohidesScrollers = true
         listScroll.drawsBackground = false
 
+        searchField.placeholderString = "Ara  ⌘K"
+        searchField.toolTip = "Dosya adında, klasöründe ve dönüştürülen metnin içinde arar.\nBüyük/küçük harf ve Türkçe karakter farkı gözetmez; birden çok kelime yazabilirsiniz.\n↑↓ belge seç · ↩ sonraki eşleşme · ⇧↩ önceki · esc temizle"
+        searchField.target = self
+        searchField.action = #selector(searchChanged)
+        searchField.sendsSearchStringImmediately = true
+        searchField.delegate = self
+        searchField.lineBreakMode = .byTruncatingTail
+        noResultsLabel.textColor = .secondaryLabelColor
+        noResultsLabel.isHidden = true
+        let listPane = NSView()
+        for v in [searchField, listScroll, noResultsLabel] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            listPane.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            searchField.topAnchor.constraint(equalTo: listPane.topAnchor, constant: 8),
+            searchField.leadingAnchor.constraint(equalTo: listPane.leadingAnchor, constant: 8),
+            searchField.trailingAnchor.constraint(equalTo: listPane.trailingAnchor, constant: -8),
+            listScroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 6),
+            listScroll.leadingAnchor.constraint(equalTo: listPane.leadingAnchor),
+            listScroll.trailingAnchor.constraint(equalTo: listPane.trailingAnchor),
+            listScroll.bottomAnchor.constraint(equalTo: listPane.bottomAnchor),
+            noResultsLabel.centerXAnchor.constraint(equalTo: listScroll.centerXAnchor),
+            noResultsLabel.topAnchor.constraint(equalTo: listScroll.topAnchor, constant: 24),
+        ])
         textView.isRichText = false
         textView.allowsUndo = true
         textView.usesFindBar = true
@@ -1138,10 +1548,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
         splitView.isVertical = true
         splitView.dividerStyle = .thin
-        splitView.addArrangedSubview(listScroll)
+        splitView.addArrangedSubview(listPane)
         splitView.addArrangedSubview(textScroll)
         splitView.setHoldingPriority(.init(260), forSubviewAt: 0)
-        listScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        listPane.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
         textScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
 
         // Boş durum
@@ -1278,6 +1688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             .separator(),
             item("Bul…", #selector(NSTextView.performFindPanelAction(_:)), "f", tag: 1),
             item("Sonrakini Bul", #selector(NSTextView.performFindPanelAction(_:)), "g", tag: 2),
+            item("Belgelerde Ara", #selector(focusSearch), "k"),
         ])
         sub("Pencere", [
             item("Küçült", #selector(NSWindow.performMiniaturize(_:)), "m"),
