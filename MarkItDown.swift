@@ -756,23 +756,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     func toggleWindow() {
-        if window.isVisible && NSApp.isActive && window.isKeyWindow { hideWindow() } else { showWindow() }
+        if window.isVisible && window.isKeyWindow { hideWindow() } else { showWindow() }
     }
 
+    /// Uygulamayı aktive etmeden gösterir; böylece tam ekran uygulamanın Space'inden çıkılmaz
+    /// ve pencere onun üzerinde açılır.
     func showWindow() {
-        NSApp.unhide(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
     }
 
-    /// Pencereyi gizleyip odağı önceki uygulamaya bırakır.
+    /// Uygulama hiç aktive edilmediği için odak zaten önceki uygulamada kalır.
     @objc func hideWindow() {
         window.orderOut(nil)
-        NSApp.hide(nil)
     }
-
-    func windowWillClose(_ notification: Notification) { NSApp.hide(nil) }
 
     func hotKeyPressed() {
         guard engineReady else {
@@ -1362,7 +1361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 try SMAppService.mainApp.register()
             }
         } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(error: error).beginSheetModal(for: window)
         }
     }
 
@@ -1429,15 +1428,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     func buildWindow() {
         window = Panel(contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
-                       styleMask: [.titled, .closable, .resizable],
+                       styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
                        backing: .buffered, defer: false)
         window.title = "MarkItDown"
         window.isReleasedWhenClosed = false
-        // Uygulamaların (tam ekran olanlar dahil) üzerinde ve tüm masaüstülerinde görünsün.
+        // BelgeBul ile aynı: uygulamayı aktive etmeyen, tam ekran uygulamalar dahil
+        // her şeyin üzerinde ve tüm masaüstülerinde görünen panel.
         window.isFloatingPanel = true
-        window.level = .floating
+        window.level = .statusBar
         window.hidesOnDeactivate = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.becomesKeyOnlyIfNeeded = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         window.delegate = self
         window.minSize = NSSize(width: 760, height: 420)
         window.contentView = dropView
